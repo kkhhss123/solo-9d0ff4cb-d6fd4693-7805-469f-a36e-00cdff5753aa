@@ -14,7 +14,9 @@
   5. 复制后删源 -> target_only；
   6. 整槽复制/整槽删源的守卫拦截；
   7. 单槽待查 + 其余槽正常；
-  8. 审计事件有记录。
+  8. 审计事件有记录；
+  9. 槽位存档/回档：存档后整槽迁走再一键退回存档时点；
+ 10. 回档中断：写入故障 -> pending_recovery、该槽写入暂停；解除后续作完成。
 """
 from __future__ import annotations
 
@@ -196,6 +198,125 @@ def main() -> int:
     status, events, _ = request("GET", "/api/audit/events?limit=50")
     actions = {e["action"] for e in events["events"]}
     check("审计包含 drill_fault 注入/解除事件", "drill_fault" in actions, str(actions))
+
+    # ============================================================ 存档与回档
+    print("-- 存档/回档：复位后先为槽 4877 建立存档 --")
+    request("POST", "/api/drill/reset", {})
+    status, arc, _ = request("POST", f"/api/slots/{target_slot}/archives")
+    check("建立存档 -> 200，同点读到源端 4 键、目标端 0 键",
+          status == 200 and arc["source_key_count"] == 4 and arc["target_key_count"] == 0
+          and arc["archive_id"].startswith("arc-"), str(arc)[:200])
+    archive_id = arc["archive_id"]
+    # 每槽一份：重复建立后列表仍只有一行，且 id 已更新
+    status, arc2, _ = request("POST", f"/api/slots/{target_slot}/archives")
+    status, listing, _ = request("GET", "/api/slots/archives")
+    check("每槽只留一份存档（重复建立覆盖旧存档）",
+          len([a for a in listing if a["slot"] == target_slot]) == 1
+          and arc2["archive_id"] != archive_id, str(listing)[:200])
+    archive_id = arc2["archive_id"]
+
+    # 读不全 -> 503 且原存档保留
+    request("POST", "/api/drill/faults",
+            {"scope": "slot", "slot": target_slot, "node": "node-b", "mode": "block_read"})
+    status, bad_arc, _ = request("POST", f"/api/slots/{target_slot}/archives")
+    check("任一端读不全 -> 503 archive_read_incomplete",
+          status == 503 and bad_arc.get("error") == "archive_read_incomplete", str(bad_arc)[:200])
+    status, kept, _ = request("GET", f"/api/slots/{target_slot}/archives")
+    check("读不全时原存档保留", kept["archive_id"] == archive_id, str(kept)[:120])
+    request("DELETE", "/api/drill/faults")
+
+    print("-- 存档后把槽 4877 整槽迁走，再回档 --")
+    request("POST", f"/api/slots/{target_slot}/replicate")
+    request("POST", f"/api/slots/{target_slot}/delete-source")
+    entry = find_slot(request("GET", f"/api/inventory/slots/{target_slot}")[1], target_slot)
+    check("回档前：4 键全部 target_only、阶段 target_owned",
+          entry["phase"] == "target_owned" and len(keys_of(entry, "target_only")) == 4,
+          str(entry.get("counts")))
+
+    # 存档后新增的键（落在其他槽），回档后必须仍在
+    status, extra, _ = request("POST", "/api/drill/keys",
+                               {"key": "rollback:smoke:extra", "value": '{"later":true}', "node": "node-b"})
+    extra_slot = extra["slot"]
+    check("后来新增的键落在别的槽", extra_slot != target_slot, str(extra))
+
+    status, rb, _ = request("POST", f"/api/slots/{target_slot}/rollback")
+    check("回档 -> 200 completed、版本递增、用的是原存档",
+          status == 200 and rb["state"] == "completed" and rb["resumed"] is False
+          and rb["archive_id"] == archive_id and isinstance(rb["cluster_version"], int),
+          str(rb)[:240])
+    entry = find_slot(request("GET", f"/api/inventory/slots/{target_slot}")[1], target_slot)
+    check("回档后：4 键回到 source_only、阶段 source_owned、目标端清空",
+          entry["phase"] == "source_owned"
+          and set(keys_of(entry, "source_only")) == {
+              "order:{batch-001}:meta", "order:{batch-001}:items",
+              "order:{batch-001}:payment", "order:{batch-001}:shipping"}
+          and keys_of(entry, "target_only") == [] and keys_of(entry, "both") == [],
+          str(entry.get("counts")))
+    status, extra_now, _ = request("GET", f"/api/keys?node=node-b&slot={extra_slot}")
+    check("其他槽不受影响：后来新增的键仍在",
+          extra_now["count"] == 1 and extra_now["keys"][0]["key"] == "rollback:smoke:extra",
+          str(extra_now)[:200])
+    status, events, _ = request("GET", f"/api/audit/events?slot={target_slot}")
+    check("审计新增 slot_rollback 回档流水，且既有迁移流水保留",
+          any(e["action"] == "slot_rollback" and e["result"] == "completed" for e in events["events"])
+          and any(e["action"] == "replicate" for e in events["events"]),
+          str({e["action"] for e in events["events"]}))
+    # 同一存档不能重复回档
+    status, again, _ = request("POST", f"/api/slots/{target_slot}/rollback")
+    check("同一存档重复回档 -> 409 rollback_already_completed",
+          status == 409 and again.get("error") == "rollback_already_completed", str(again)[:160])
+
+    print("-- 回档中断演练：注入写入故障 -> 待恢复；解除后用原存档续作 --")
+    # 重新存档并制造一个迁移后的现场，再让回档在目标端写入时中断
+    status, arc3, _ = request("POST", f"/api/slots/{target_slot}/archives")
+    request("POST", f"/api/slots/{target_slot}/replicate")
+    request("POST", f"/api/slots/{target_slot}/delete-source")
+    request("POST", "/api/drill/faults",
+            {"scope": "slot", "slot": target_slot, "node": "node-b", "mode": "block_write"})
+    status, interrupted, _ = request("POST", f"/api/slots/{target_slot}/rollback")
+    check("写入报错导致回档中断 -> 503 rollback_interrupted / pending_recovery",
+          status == 503 and interrupted.get("error") == "rollback_interrupted"
+          and interrupted.get("state") == "pending_recovery", str(interrupted)[:240])
+
+    entry = find_slot(request("GET", f"/api/inventory/slots/{target_slot}")[1], target_slot)
+    check("清点只显示待恢复：status=pending_recovery、三份名单为 null",
+          entry["status"] == "pending_recovery" and entry["source_only"] is None
+          and entry["target_only"] is None and entry["both"] is None
+          and entry["rollback"]["state"] == "pending_recovery", str(entry)[:240])
+    status, jobs, _ = request("GET", "/api/slots/rollback-state")
+    job = next((j for j in jobs if j["slot"] == target_slot), None)
+    check("回档状态接口显示待恢复作业（阶段 source_restored、带 last_error）",
+          job is not None and job["state"] == "pending_recovery"
+          and job["phase"] == "source_restored" and bool(job["last_error"]), str(job))
+
+    # 待恢复期间该槽写入被暂停
+    status, paused, _ = request("POST", "/api/migration/replicate",
+                                {"key": "order:{batch-001}:meta"})
+    check("待恢复槽写入暂停 -> 409 slot_rollback_pending",
+          status == 409 and paused.get("error") == "slot_rollback_pending", str(paused)[:200])
+    # 其他槽照常操作
+    status, other_slots_inv, _ = request("GET", "/api/inventory")
+    other_slot = next(s["slot"] for s in other_slots_inv["slots"]
+                      if s["slot"] != target_slot and s["status"] == "ok"
+                      and s["counts"]["source_total"] > 0)
+    other_key = request("GET", f"/api/keys?node=node-a&slot={other_slot}")[1]["keys"][0]["key"]
+    status, ok_write, _ = request("POST", "/api/migration/replicate", {"key": other_key})
+    check("其他槽写入不受影响 -> 200", status == 200 and ok_write["outcome"] in
+          {"replicated", "already_replicated"}, str(ok_write)[:160])
+
+    # 故障解除，用原存档续作
+    request("DELETE", "/api/drill/faults")
+    status, resumed, _ = request("POST", f"/api/slots/{target_slot}/rollback")
+    check("解除后续作 -> 200 completed、resumed=true、仍是同一存档",
+          status == 200 and resumed["state"] == "completed" and resumed["resumed"] is True
+          and resumed["archive_id"] == arc3["archive_id"], str(resumed)[:240])
+    entry = find_slot(request("GET", f"/api/inventory/slots/{target_slot}")[1], target_slot)
+    check("续作完成后清点恢复 ok，4 键回到 source_only",
+          entry["status"] == "ok" and entry["phase"] == "source_owned"
+          and len(keys_of(entry, "source_only")) == 4, str(entry.get("counts")))
+    status, jobs, _ = request("GET", "/api/slots/rollback-state")
+    check("回档作业收敛为 completed",
+          next(j for j in jobs if j["slot"] == target_slot)["state"] == "completed", str(jobs))
 
     print(f"\n== 全部 {_passed} 项检查通过：{BASE_URL} ==")
     return 0

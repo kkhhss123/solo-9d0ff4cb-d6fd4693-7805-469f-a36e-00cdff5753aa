@@ -31,3 +31,5 @@ def test_smoke_script_end_to_end(live_server: str) -> None:
     assert "复制后源节点库存仍有该键（未删源）" in proc.stdout
     assert "目标无键删源 -> 409 target_key_missing" in proc.stdout
     assert "标记 pending_check 且名单为 null" in proc.stdout
+    assert "清点只显示待恢复：status=pending_recovery、三份名单为 null" in proc.stdout
+    assert "解除后续作 -> 200 completed、resumed=true、仍是同一存档" in proc.stdout

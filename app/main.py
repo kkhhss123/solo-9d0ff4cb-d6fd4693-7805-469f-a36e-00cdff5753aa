@@ -21,6 +21,8 @@ from . import __version__
 from .config import default_data_dir, seed_on_startup
 from .models import (
     AddKeyRequest,
+    ArchiveDetail,
+    ArchiveSummary,
     DeleteSourceRequest,
     FaultRequest,
     Health,
@@ -29,6 +31,8 @@ from .models import (
     KeyRequest,
     Overview,
     ResetRequest,
+    RollbackJobView,
+    RollbackResult,
     SlotBulkResult,
     SlotSummary,
 )
@@ -37,9 +41,10 @@ from .storage import StoreUnavailable
 
 TAGS = [
     {"name": "01-总览", "description": "健康检查、双节点库存概览、槽位清单"},
-    {"name": "02-同点清点", "description": "每槽三份名单：只在源端 / 只在目标端 / 两边都有；待查槽位"},
+    {"name": "02-同点清点", "description": "每槽三份名单：只在源端 / 只在目标端 / 两边都有；待查槽位、待恢复槽位"},
     {"name": "03-迁槽步骤", "description": "复制与删源分步操作；目标端有键才能删源"},
-    {"name": "04-演练数据与故障", "description": "样例数据重置/补键、待查故障注入、审计事件"},
+    {"name": "04-槽位存档与回档", "description": "每槽一份同点存档；一键回档、中断待恢复与续作"},
+    {"name": "05-演练数据与故障", "description": "样例数据重置/补键、待查/写入故障注入、审计事件"},
 ]
 
 
@@ -121,6 +126,25 @@ def create_app(drill: Drill | None = None) -> FastAPI:
     def list_slots(drill: Drill = Depends(get_drill)) -> list[SlotSummary]:
         return drill.slot_summaries()
 
+    # 静态路径必须声明在 "/api/slots/{slot}" 之前，避免被槽位参数路由吞掉
+    @app.get(
+        "/api/slots/archives",
+        response_model=list[ArchiveSummary],
+        tags=["04-槽位存档与回档"],
+        summary="列出全部槽位存档摘要",
+    )
+    def list_slot_archives(drill: Drill = Depends(get_drill)) -> list[ArchiveSummary]:
+        return drill.list_archives()
+
+    @app.get(
+        "/api/slots/rollback-state",
+        response_model=list[RollbackJobView],
+        tags=["04-槽位存档与回档"],
+        summary="查看全部回档作业（含待恢复与已完成）",
+    )
+    def list_rollback_state(drill: Drill = Depends(get_drill)) -> list[RollbackJobView]:
+        return drill.rollback_state()
+
     @app.get(
         "/api/slots/{slot}",
         tags=["01-总览"],
@@ -154,7 +178,7 @@ def create_app(drill: Drill | None = None) -> FastAPI:
 
     @app.get(
         "/api/audit/events",
-        tags=["04-演练数据与故障"],
+        tags=["05-演练数据与故障"],
         summary="迁槽/故障操作审计流水（最新在前）",
     )
     def audit_events(
@@ -233,10 +257,65 @@ def create_app(drill: Drill | None = None) -> FastAPI:
     ) -> SlotBulkResult:
         return drill.delete_source_slot(slot)
 
+    # ------------------------------------------------------ archive & rollback
+    @app.post(
+        "/api/slots/{slot}/archives",
+        response_model=ArchiveDetail,
+        tags=["04-槽位存档与回档"],
+        summary="为槽建立/覆盖存档：同一时点读全两端键值与槽位台账（每槽一份）",
+    )
+    def create_slot_archive(
+        slot: int = Path(..., ge=0, le=16383), drill: Drill = Depends(get_drill)
+    ) -> ArchiveDetail:
+        return drill.create_slot_archive(slot)
+
+    @app.get(
+        "/api/slots/{slot}/archives",
+        response_model=ArchiveDetail,
+        tags=["04-槽位存档与回档"],
+        summary="查看某槽存档详情（两端完整键值 + 存档时台账）",
+    )
+    def get_slot_archive(
+        slot: int = Path(..., ge=0, le=16383), drill: Drill = Depends(get_drill)
+    ) -> ArchiveDetail:
+        return drill.get_archive(slot)
+
+    @app.delete(
+        "/api/slots/{slot}/archives",
+        tags=["04-槽位存档与回档"],
+        summary="删除某槽存档（有待恢复回档作业时拒绝）",
+    )
+    def delete_slot_archive(
+        slot: int = Path(..., ge=0, le=16383), drill: Drill = Depends(get_drill)
+    ) -> dict:
+        return drill.delete_slot_archive(slot)
+
+    @app.post(
+        "/api/slots/{slot}/rollback",
+        response_model=RollbackResult,
+        tags=["04-槽位存档与回档"],
+        summary="用存档回档该槽；中断后重入即用原存档续作（待恢复）",
+    )
+    def rollback_slot(
+        slot: int = Path(..., ge=0, le=16383), drill: Drill = Depends(get_drill)
+    ) -> RollbackResult:
+        return drill.rollback_slot(slot)
+
+    @app.get(
+        "/api/slots/{slot}/rollback-state",
+        response_model=list[RollbackJobView],
+        tags=["04-槽位存档与回档"],
+        summary="查看单槽回档作业状态（无作业返回空列表）",
+    )
+    def get_rollback_state(
+        slot: int = Path(..., ge=0, le=16383), drill: Drill = Depends(get_drill)
+    ) -> list[RollbackJobView]:
+        return drill.rollback_state(slot)
+
     # ----------------------------------------------------------- drill controls
     @app.post(
         "/api/drill/reset",
-        tags=["04-演练数据与故障"],
+        tags=["05-演练数据与故障"],
         summary="清空并重新灌入样例数据（演练复位）",
     )
     def reset_drill(
@@ -250,25 +329,25 @@ def create_app(drill: Drill | None = None) -> FastAPI:
             return {"reset": True, "reseeded": False}
         return drill.reset()
 
-    @app.post("/api/drill/seed", tags=["04-演练数据与故障"], summary="幂等补齐样例键")
+    @app.post("/api/drill/seed", tags=["05-演练数据与故障"], summary="幂等补齐样例键")
     def seed_drill(drill: Drill = Depends(get_drill)) -> dict:
         return drill.seed()
 
     @app.post(
         "/api/drill/keys",
-        tags=["04-演练数据与故障"],
+        tags=["05-演练数据与故障"],
         summary="向某节点库存补一个自定义样例键（自动算槽并登记）",
     )
     def add_key(payload: AddKeyRequest, drill: Drill = Depends(get_drill)) -> dict:
         return drill.add_key(payload.key, payload.value, node=payload.node)
 
-    @app.get("/api/drill/faults", tags=["04-演练数据与故障"], summary="查看当前故障注入")
+    @app.get("/api/drill/faults", tags=["05-演练数据与故障"], summary="查看当前故障注入")
     def get_faults(drill: Drill = Depends(get_drill)) -> dict:
         return drill.fault_state()
 
     @app.post(
         "/api/drill/faults",
-        tags=["04-演练数据与故障"],
+        tags=["05-演练数据与故障"],
         summary="注入/解除“库存无法核实”故障（用于产生待查槽）",
     )
     def apply_fault(payload: FaultRequest, drill: Drill = Depends(get_drill)) -> dict:
@@ -282,7 +361,7 @@ def create_app(drill: Drill | None = None) -> FastAPI:
 
     @app.delete(
         "/api/drill/faults",
-        tags=["04-演练数据与故障"],
+        tags=["05-演练数据与故障"],
         summary="解除全部故障注入",
     )
     def clear_all_faults(drill: Drill = Depends(get_drill)) -> dict:
@@ -334,6 +413,8 @@ _INDEX_HTML = """<!DOCTYPE html>
   .badge { font-size:11px; padding:2px 9px; border-radius:999px; border:1px solid var(--line); color:var(--muted); }
   .badge.ok { color:#052e16; background:var(--ok); border-color:var(--ok); }
   .badge.pending { color:#450a0a; background:var(--warn); border-color:var(--warn); }
+  .badge.recovery { color:#451a03; background:#fbbf24; border-color:#d97706; }
+  .badge.archived { color:#082f49; background:#7dd3fc; border-color:#0284c7; }
   .badge.phase-source_owned { background:#422006; color:#fcd34d; border-color:#a16207; }
   .badge.phase-migrating { background:#0c4a6e; color:#bae6fd; border-color:#0369a1; }
   .badge.phase-target_owned { background:#052e16; color:#86efac; border-color:#166534; }
@@ -394,13 +475,30 @@ curl -s -X POST http://localhost:8000/api/slots/4877/replicate
 curl -s -X POST http://localhost:8000/api/slots/4877/delete-source
 
 # 7) 待查演练：把槽 4877 注入“无法核实”，清点时该槽标 pending_check，其余槽照常
-curl -s -X POST http://localhost:8000/api/drill/faults -H 'Content-Type: application/json' \
+curl -s -X POST http://localhost:8000/api/drill/faults -H 'Content-Type: application/json' \\
   -d '{"scope":"slot","slot":4877,"node":"node-b","mode":"block_read"}'
 curl -s http://localhost:8000/api/inventory | python3 -m json.tool
-curl -s -X DELETE http://localhost:8000/api/drill/faults</pre>
+curl -s -X DELETE http://localhost:8000/api/drill/faults
+
+# 8) 存档与回档（重做切槽前操作）：先存档 → 整槽迁走 → 一键退回存档时点
+curl -s -X POST http://localhost:8000/api/slots/4877/archives | python3 -m json.tool
+curl -s -X POST http://localhost:8000/api/slots/4877/replicate
+curl -s -X POST http://localhost:8000/api/slots/4877/delete-source
+curl -s -X POST http://localhost:8000/api/slots/4877/rollback | python3 -m json.tool
+curl -s http://localhost:8000/api/inventory/slots/4877 | python3 -m json.tool
+
+# 9) 回档中断演练：注入写入故障后回档 → 该槽 pending_recovery、写入暂停；
+#    解除故障后用同一存档续作完成
+curl -s -X POST http://localhost:8000/api/drill/faults -H 'Content-Type: application/json' \\
+  -d '{"scope":"slot","slot":4877,"node":"node-b","mode":"block_write"}'
+curl -s -i -X POST http://localhost:8000/api/slots/4877/rollback
+curl -s http://localhost:8000/api/slots/rollback-state | python3 -m json.tool
+curl -s -X DELETE http://localhost:8000/api/drill/faults
+curl -s -X POST http://localhost:8000/api/slots/4877/rollback</pre>
 
   <div class="toolbar">
     <button class="act" onclick="faultSlot(4877,'block_read')">注入槽 4877 待查</button>
+    <button class="act" onclick="writeFaultSlot(4877)">注入槽 4877 写入故障</button>
     <button class="act" onclick="clearFaults()">解除全部故障</button>
     <button class="act danger" onclick="resetDrill()">重置演练</button>
   </div>
@@ -433,13 +531,34 @@ function renderCards(ov){
     <div class="card"><div class="k">活动故障 / 状态</div><div class="v" style="color:${ov.active_faults.length?'var(--warn)':'var(--ok)'}">${ov.active_faults.length} 个 · ${ov.active_faults.length?'待查中':'正常'}</div></div>`;
 }
 
+let archivedSlots = new Set();
+
 function renderInventory(inv){
   const host=document.getElementById('slots');
   host.innerHTML = inv.slots.map(s=>{
+    const hasArchive = archivedSlots.has(s.slot);
+    const archiveBadge = hasArchive ? '<span class="badge archived">已存档</span>' : '';
+    if(s.status==='pending_recovery'){
+      const rb = s.rollback || {};
+      return `<div class="slot"><div class="slot-head">
+        <span class="slot-id">槽 ${s.slot}</span>
+        <span class="badge recovery">待恢复 pending_recovery</span>
+        ${archiveBadge}
+        <span class="badge">阶段 ${esc(rb.phase||'-')}</span></div>
+        <div class="pending-box" style="border-color:#d97706;color:#fde68a;background:#451a0355">
+          该槽回档中断，按演练规则暂停此槽写入；清点只显示“待恢复”，不返回半程名单。<br/>
+          最近错误：${esc(rb.last_error||'无')}。请先解除写入故障，再用原存档续作。
+        </div>
+        <div class="toolbar" style="margin-bottom:0">
+          <button class="act" onclick="resumeRollback(${s.slot})">用原存档续作回档</button>
+          <button class="act" onclick="clearFaults();loadAll()">解除故障并刷新</button>
+        </div></div>`;
+    }
     if(s.status==='pending_check'){
       return `<div class="slot"><div class="slot-head">
         <span class="slot-id">槽 ${s.slot}</span>
         <span class="badge pending">待查 pending_check</span>
+        ${archiveBadge}
         <span class="badge">${esc(s.reason||'无法核实')}</span></div>
         <div class="pending-box">该槽库存暂时无法核实，按演练规则不返回可能失真的三份名单（null）。其余槽位不受影响。</div>
         <div class="toolbar" style="margin-bottom:0">
@@ -451,10 +570,13 @@ function renderInventory(inv){
       <span class="slot-id">槽 ${s.slot}</span>
       <span class="badge ok">已核实</span>
       <span class="badge phase-${s.phase}">${s.phase}</span>
+      ${archiveBadge}
       <span class="badge">源 ${c.source_total} · 目标 ${c.target_total}</span>
       <span style="flex:1"></span>
       <button class="act" onclick="replicateSlot(${s.slot})">整槽复制</button>
       <button class="act" onclick="deleteSlot(${s.slot})">整槽删源（带守卫）</button>
+      <button class="act" onclick="archiveSlot(${s.slot})">${hasArchive?'重新存档':'建立存档'}</button>
+      <button class="act" onclick="rollbackSlot(${s.slot})" ${hasArchive?'':'disabled style="opacity:.45"'}>回档</button>
     </div>
     <div class="lists">
       <div class="col src"><h3><span>只在源端 source_only</span><span>${c.source_only}</span></h3>${keyList(s.source_only)}</div>
@@ -467,7 +589,9 @@ function renderInventory(inv){
 
 async function loadAll(silent=false){
   try{
-    const [ov, inv] = await Promise.all([api('/api/overview'), api('/api/inventory')]);
+    const [ov, inv, archives] = await Promise.all([
+      api('/api/overview'), api('/api/inventory'), api('/api/slots/archives')]);
+    archivedSlots = new Set(archives.map(a=>a.slot));
     renderCards(ov); renderInventory(inv);
     if(!silent) toast(`快照 ${inv.snapshot_id} @ v${inv.cluster_version} 已加载（${inv.tracked_slot_count} 槽）`);
   }catch(e){ if(!silent) toast('加载失败：'+e.message, false); }
@@ -482,6 +606,11 @@ async function faultSlot(slot, mode){
     body:JSON.stringify({scope:'slot',slot,node:'node-b',mode})});
     toast(`槽 ${slot} 已标记为无法核实`); await loadAll(); }catch(e){ toast(e.message,false); }
 }
+async function writeFaultSlot(slot){
+  try{ await api('/api/drill/faults',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({scope:'slot',slot,node:'node-b',mode:'block_write'})});
+    toast(`槽 ${slot} 已注入写入故障（回档将中断为待恢复）`); await loadAll(); }catch(e){ toast(e.message,false); }
+}
 async function clearFaults(){
   try{ await api('/api/drill/faults',{method:'DELETE'}); toast('故障已全部解除'); await loadAll(); }
   catch(e){ toast(e.message,false); }
@@ -495,6 +624,23 @@ async function deleteSlot(slot){
   try{ const r=await api(`/api/slots/${slot}/delete-source`,{method:'POST'});
     toast(`槽 ${slot} 删源：删除 ${r.succeeded.length}，守卫拦截 ${r.blocked.length}`); await loadAll(); }
   catch(e){ toast('删源失败：'+e.message,false); }
+}
+async function archiveSlot(slot){
+  try{ const r=await api(`/api/slots/${slot}/archives`,{method:'POST'});
+    toast(`槽 ${slot} 存档已保存（源 ${r.source_key_count} 键 / 目标 ${r.target_key_count} 键，同点读取）`);
+    await loadAll(); }
+  catch(e){ toast('存档失败：'+e.message,false); }
+}
+async function rollbackSlot(slot){
+  if(!confirm('确定用该槽存档回档？两端该槽库存与迁移阶段将被存档替换，后来新增的键会被清除。')) return;
+  try{ const r=await api(`/api/slots/${slot}/rollback`,{method:'POST'});
+    toast(`槽 ${slot} 回档完成（v${r.cluster_version}${r.resumed?'，续作':''}）`); await loadAll(); }
+  catch(e){ toast('回档未完成：'+e.message,false); await loadAll(); }
+}
+async function resumeRollback(slot){
+  try{ const r=await api(`/api/slots/${slot}/rollback`,{method:'POST'});
+    toast(`槽 ${slot} 待恢复已续作完成（v${r.cluster_version}）`); await loadAll(); }
+  catch(e){ toast('续作失败：'+e.message,false); await loadAll(); }
 }
 loadAll();
 setInterval(()=>{ if(!document.hidden) loadAll(true); }, 15000);

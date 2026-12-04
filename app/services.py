@@ -25,6 +25,8 @@ from typing import Any
 from . import __version__
 from .config import NODE_ROLES, NODE_SOURCE, NODE_TARGET
 from .models import (
+    ArchiveDetail,
+    ArchiveSummary,
     BlockedKey,
     Health,
     InventoryEnvelope,
@@ -32,6 +34,8 @@ from .models import (
     KeyOperationResult,
     NodeStatus,
     Overview,
+    RollbackJobView,
+    RollbackResult,
     SlotBulkResult,
     SlotCounts,
     SlotInventory,
@@ -41,6 +45,7 @@ from .redis_slots import key_slot, validate_slot
 from .seed import SEED_KEYS, seed_slot_plan
 from .storage import (
     ControlStore,
+    KeyRow,
     NodeStore,
     PairSnapshot,
     StoreUnavailable,
@@ -86,6 +91,19 @@ class Drill:
             return self.node_b
         raise DrillError("unknown_node", f"未知节点 {node!r}，只支持 node-a / node-b", 422)
 
+    def _guard_slot_writable_locked(self, slot: int) -> None:
+        """待恢复（回档中断）的槽暂停一切常规写入，故障解除后只能走回档恢复。"""
+        job = self.control.get_rollback_job(slot)
+        if job is not None and job["state"] == "pending_recovery":
+            raise DrillError(
+                "slot_rollback_pending",
+                f"槽 {slot} 的回档中断、处于待恢复状态，已暂停该槽的迁移/补键写入；"
+                "请先解除写入故障，再调用回档接口用原存档完成恢复。",
+                409,
+                {"slot": slot, "archive_id": job["archive_id"], "phase": job["phase"],
+                 "resume_url": f"/api/slots/{slot}/rollback"},
+            )
+
     def _seed_locked(self) -> dict[str, int]:
         for key, value in SEED_KEYS:
             slot = key_slot(key)
@@ -127,6 +145,7 @@ class Drill:
             )
         with self.lock:
             store = self._store(node)
+            self._guard_slot_writable_locked(slot)
             _inserted, changed = store.put_key(slot, key, value, origin_node=node)
             self.control.upsert_slot(slot, state=None)
             version = self.control.bump_version()
@@ -176,6 +195,7 @@ class Drill:
         """第一步：把键从源节点复制到目标节点。**不删源**，可重复执行。"""
         slot = key_slot(key)
         with self.lock:
+            self._guard_slot_writable_locked(slot)
             src = self.node_a.get_key(key)
             if src is None:
                 tgt = self.node_b.get_key(key)
@@ -229,6 +249,7 @@ class Drill:
         """第二步：删除源节点上的键。守卫：目标端必须已有该键。"""
         slot = key_slot(key)
         with self.lock:
+            self._guard_slot_writable_locked(slot)
             src = self.node_a.get_key(key)
             if src is None:
                 raise DrillError(
@@ -308,6 +329,7 @@ class Drill:
         """整槽复制：把源端该槽的全部键逐个复制到目标（分步操作的批量入口）。"""
         validate_slot(slot)
         with self.lock:
+            self._guard_slot_writable_locked(slot)
             keys = [row.key for row in self.node_a.list_slot(slot)]
             results = [self.replicate_key(key) for key in keys]
             return SlotBulkResult(
@@ -321,6 +343,7 @@ class Drill:
         """整槽删源：逐键执行“目标有键才删”的守卫；未满足的键列入 blocked。"""
         validate_slot(slot)
         with self.lock:
+            self._guard_slot_writable_locked(slot)
             keys = [row.key for row in self.node_a.list_slot(slot)]
             succeeded: list[KeyOperationResult] = []
             blocked: list[BlockedKey] = []
@@ -341,6 +364,319 @@ class Drill:
                 succeeded=succeeded,
                 blocked=blocked,
             )
+
+    # --------------------------------------------------------- slot archive/rollback
+    @staticmethod
+    def _row_to_item(row: KeyRow) -> KeyItem:
+        return KeyItem(
+            key=row.key,
+            slot=row.slot,
+            value=row.value,
+            value_sha256=row.value_sha256,
+            origin_node=row.origin_node,
+            updated_at=row.updated_at,
+        )
+
+    def _job_view_locked(self, job: dict[str, Any]) -> RollbackJobView:
+        return RollbackJobView(
+            slot=int(job["slot"]),
+            state=job["state"],  # type: ignore[arg-type]
+            archive_id=job["archive_id"],
+            created_at=job["created_at"],
+            updated_at=job["updated_at"],
+            finished_at=job.get("finished_at"),
+            last_error=job.get("last_error"),
+            phase=job["phase"],
+        )
+
+    def rollback_state(self, slot: int | None = None) -> list[RollbackJobView]:
+        """查看回档作业（默认全部；给 slot 只看该槽，无作业返回空列表）。"""
+        with self.lock:
+            if slot is not None:
+                validate_slot(slot)
+                job = self.control.get_rollback_job(slot)
+                return [self._job_view_locked(job)] if job else []
+            return [self._job_view_locked(j) for j in self.control.list_rollback_jobs()]
+
+    def list_archives(self) -> list[ArchiveSummary]:
+        with self.lock:
+            return [
+                ArchiveSummary(
+                    slot=a["slot"],
+                    archive_id=a["archive_id"],
+                    created_at=a["created_at"],
+                    cluster_version=a["cluster_version"],
+                    source_node=a["source_node"],
+                    target_node=a["target_node"],
+                    source_key_count=a["source_key_count"],
+                    target_key_count=a["target_key_count"],
+                )
+                for a in self.control.list_archives()
+            ]
+
+    def get_archive(self, slot: int) -> ArchiveDetail:
+        validate_slot(slot)
+        with self.lock:
+            archive = self.control.get_archive(slot)
+            if archive is None:
+                raise DrillError(
+                    "archive_not_found",
+                    f"槽 {slot} 还没有存档；请先 POST /api/slots/{slot}/archives 建立存档。",
+                    404,
+                    {"slot": slot},
+                )
+            return ArchiveDetail(
+                slot=archive["slot"],
+                archive_id=archive["archive_id"],
+                created_at=archive["created_at"],
+                cluster_version=archive["cluster_version"],
+                source_node=archive["source_node"],
+                target_node=archive["target_node"],
+                source_key_count=archive["source_key_count"],
+                target_key_count=archive["target_key_count"],
+                source_keys=[self._row_to_item(KeyRow(**k)) for k in archive["source_keys"]],
+                target_keys=[self._row_to_item(KeyRow(**k)) for k in archive["target_keys"]],
+                registry=archive["registry"],
+            )
+
+    def create_slot_archive(self, slot: int) -> ArchiveDetail:
+        """为一个槽建立（或覆盖）存档：同一时点读全两端键值 + 槽位台账。
+
+        - 两端名单通过 :class:`PairSnapshot` 在**同一读事务**里读取（同点）；
+        - 任一端读不全（演练读故障/真实 SQLite 错误）→ 整体失败，**保留原存档**；
+        - 每槽只留一份存档：重复建立按 slot 覆盖旧存档。
+        """
+        validate_slot(slot)
+        with self.lock:
+            # PairSnapshot 走独立连接，不经过 NodeStore 故障开关；与清点一致，先显式判故障
+            unreadable = self._block_reason(slot)
+            if unreadable is not None:
+                self.control.record_event(
+                    action="slot_archive",
+                    result="blocked_unreadable",
+                    version=self.control.get_version(),
+                    slot=slot,
+                    detail={"reason": unreadable},
+                )
+                raise DrillError(
+                    "archive_read_incomplete",
+                    f"槽 {slot} 至少有一端库存无法核实，本次存档未建立/未覆盖，原存档（如有）保留。",
+                    503,
+                    {"slot": slot, "reason": unreadable},
+                )
+            try:
+                with PairSnapshot(self.node_a.path, self.node_b.path) as snap:
+                    snap.begin()
+                    try:
+                        source_rows = snap.read_slot(NODE_SOURCE, slot)
+                        target_rows = snap.read_slot(NODE_TARGET, slot)
+                    except (sqlite3.Error, StoreUnavailable) as exc:
+                        snap.rollback()
+                        # 读不全：不触碰 slot_archives，原存档原样保留
+                        self.control.record_event(
+                            action="slot_archive",
+                            result="blocked_unreadable",
+                            version=self.control.get_version(),
+                            slot=slot,
+                            detail={"reason": str(exc)},
+                        )
+                        raise DrillError(
+                            "archive_read_incomplete",
+                            f"槽 {slot} 至少有一端库存无法核实，本次存档未建立/未覆盖，原存档（如有）保留。",
+                            503,
+                            {"slot": slot, "reason": str(exc)},
+                        )
+                    snap.commit()
+            except sqlite3.Error as exc:  # 连接/ATTACH 阶段的真实库错误
+                self.control.record_event(
+                    action="slot_archive",
+                    result="blocked_unreadable",
+                    version=self.control.get_version(),
+                    slot=slot,
+                    detail={"reason": f"{type(exc).__name__}: {exc}"},
+                )
+                raise DrillError(
+                    "archive_read_incomplete",
+                    f"槽 {slot} 库存读取失败，本次存档未建立/未覆盖，原存档（如有）保留。",
+                    503,
+                    {"slot": slot, "reason": f"{type(exc).__name__}: {exc}"},
+                )
+
+            payload = {
+                "slot": slot,
+                "archive_id": "arc-" + uuid.uuid4().hex[:12],
+                "created_at": now_iso(),
+                "cluster_version": self.control.get_version(),
+                "source_node": NODE_SOURCE,
+                "target_node": NODE_TARGET,
+                "source_keys": [r.to_dict() for r in source_rows],
+                "target_keys": [r.to_dict() for r in target_rows],
+                "registry": self.control.get_slot(slot),
+            }
+            self.control.save_archive(payload)
+            self.control.record_event(
+                action="slot_archive",
+                result="created",
+                version=self.control.get_version(),
+                slot=slot,
+                detail={
+                    "archive_id": payload["archive_id"],
+                    "source_keys": len(source_rows),
+                    "target_keys": len(target_rows),
+                    "cluster_version": payload["cluster_version"],
+                },
+            )
+            return self.get_archive(slot)
+
+    def delete_slot_archive(self, slot: int) -> dict[str, Any]:
+        validate_slot(slot)
+        with self.lock:
+            job = self.control.get_rollback_job(slot)
+            if job is not None and job["state"] == "pending_recovery":
+                raise DrillError(
+                    "slot_rollback_pending",
+                    f"槽 {slot} 有待恢复的回档作业，存档正用于恢复，不能删除。",
+                    409,
+                    {"slot": slot},
+                )
+            removed = self.control.delete_archive(slot)
+            self.control.record_event(
+                action="slot_archive",
+                result="deleted" if removed else "not_found",
+                version=self.control.get_version(),
+                slot=slot,
+            )
+            return {"slot": slot, "deleted": removed}
+
+    def rollback_slot(self, slot: int) -> RollbackResult:
+        """用存档把一个槽退回存档时点；中断后重入即续作（待恢复）。
+
+        阶段（进度持久化在 ``rollback_jobs``，服务重启不丢）：
+        ``not_started → source_restored → target_restored → completed``。
+
+        1. 存档缺失 → 404；该槽有待恢复作业时，同接口用**原存档**继续；
+        2. 逐端在单事务内用存档替换该槽库存：删除后来新增的键、写回存档键值，
+           其他槽一律不动；
+        3. 两端都替换成功后，用存档整行替换槽位台账（迁移阶段一并回退）；
+        4. 成功才递增 ``cluster_version``、记一条 ``slot_rollback`` 回档流水，
+           既有流水全部保留；
+        5. 任一端写入报错/进程中断：作业留在 ``pending_recovery``，已完成的端
+           保持替换后状态、未完成的端保持原状，重入时跳过已完成阶段续作。
+        """
+        validate_slot(slot)
+        with self.lock:
+            archive = self.control.get_archive(slot)
+            if archive is None:
+                raise DrillError(
+                    "archive_not_found",
+                    f"槽 {slot} 没有可用存档，无法回档；请先 POST /api/slots/{slot}/archives。",
+                    404,
+                    {"slot": slot},
+                )
+
+            existing = self.control.get_rollback_job(slot)
+            if (
+                existing is not None
+                and existing["state"] == "completed"
+                and existing["archive_id"] == archive["archive_id"]
+            ):
+                # 同一存档已回档完成：不自动重放；重新存档会开启新一轮回档
+                raise DrillError(
+                    "rollback_already_completed",
+                    f"槽 {slot} 已用该存档回档完成；如需再次回档，请先重新建立存档再调用。",
+                    409,
+                    {"slot": slot, "archive_id": existing["archive_id"]},
+                )
+
+            resumed = existing is not None and existing["state"] == "pending_recovery"
+            phase = existing["phase"] if resumed else "not_started"
+            job = {
+                "slot": slot,
+                "archive_id": archive["archive_id"],
+                "state": "pending_recovery",
+                "created_at": existing["created_at"] if resumed else now_iso(),
+                "updated_at": now_iso(),
+                "finished_at": None,
+                "last_error": existing.get("last_error") if resumed else None,
+                "phase": phase,
+            }
+            if not resumed:
+                self.control.upsert_rollback_job(job)
+
+            source_snapshot = [KeyRow(**k) for k in archive["source_keys"]]
+            target_snapshot = [KeyRow(**k) for k in archive["target_keys"]]
+            replaced: dict[str, dict[str, int]] = {}
+
+            def _mark(phase_next: str, error: str | None = None) -> None:
+                job["phase"] = phase_next
+                job["updated_at"] = now_iso()
+                job["last_error"] = error
+                self.control.upsert_rollback_job(job)
+
+            def _restore(store: NodeStore, snapshot: list[KeyRow], phase_done: str) -> None:
+                if job["phase"] in {phase_done, "target_restored", "completed"}:
+                    replaced[store.node_id] = {"deleted": 0, "inserted": 0, "skipped": True}
+                    return
+                try:
+                    stats = store.replace_slot_keys(slot, snapshot)
+                except (sqlite3.Error, StoreUnavailable) as exc:
+                    _mark(job["phase"], f"{store.node_id}: {type(exc).__name__}: {exc}")
+                    raise DrillError(
+                        "rollback_interrupted",
+                        f"槽 {slot} 回档在 {store.node_id} 写入时中断，已标记为待恢复；"
+                        "该槽写入已暂停，故障解除后重新调用本接口即可用原存档续作。",
+                        503,
+                        self._pending_extra_locked(slot, str(exc)),
+                    )
+                replaced[store.node_id] = stats
+                _mark(phase_done)
+
+            # 阶段一：源端；阶段二：目标端（各自单事务原子替换）
+            _restore(self.node_a, source_snapshot, "source_restored")
+            _restore(self.node_b, target_snapshot, "target_restored")
+
+            # 阶段三：槽位台账整行回到存档时点（迁移阶段/started/cutover 一并回退）
+            self.control.replace_slot_registry(slot, archive["registry"])
+
+            version = self.control.bump_version()
+            job["state"] = "completed"
+            job["phase"] = "completed"
+            job["finished_at"] = now_iso()
+            job["updated_at"] = now_iso()
+            job["last_error"] = None
+            self.control.upsert_rollback_job(job)
+            self.control.record_event(
+                action="slot_rollback",
+                result="completed",
+                version=version,
+                slot=slot,
+                detail={
+                    "archive_id": archive["archive_id"],
+                    "resumed": resumed,
+                    "replaced": replaced,
+                    "archive_cluster_version": archive["cluster_version"],
+                },
+            )
+            return RollbackResult(
+                slot=slot,
+                state="completed",
+                archive_id=archive["archive_id"],
+                resumed=resumed,
+                cluster_version=version,
+                replaced=replaced,
+                inventory_url=f"/api/inventory/slots/{slot}",
+            )
+
+    def _pending_extra_locked(self, slot: int, error: str) -> dict[str, Any]:
+        job = self.control.get_rollback_job(slot)
+        return {
+            "slot": slot,
+            "state": "pending_recovery",
+            "archive_id": job["archive_id"] if job else None,
+            "phase": job["phase"] if job else None,
+            "last_error": error,
+            "resume_url": f"/api/slots/{slot}/rollback",
+        }
 
     # ------------------------------------------------------------- fault injection
     def _block_reason(self, slot: int) -> str | None:
@@ -365,16 +701,35 @@ class Drill:
         with self.lock:
             if mode == "clear":
                 if scope == "node" and node is not None:
-                    self._store(node).set_node_read_fault(False)
+                    store = self._store(node)
+                    store.set_node_read_fault(False)
+                    store.set_node_write_fault(False)
                 elif scope == "slot" and slot is not None:
                     s = validate_slot(slot)
                     targets = [node] if node else [NODE_SOURCE, NODE_TARGET]
                     for n in targets:
-                        self._store(n).unblock_slot(s)
+                        store = self._store(n)
+                        store.unblock_slot(s)
+                        store.unblock_slot_write(s)
                 else:
                     self.node_a.clear_faults()
                     self.node_b.clear_faults()
                 result = "cleared"
+            elif mode == "block_write":
+                if scope == "node":
+                    n = node or NODE_TARGET
+                    self._store(n).set_node_write_fault(True)
+                else:
+                    if slot is None:
+                        raise DrillError(
+                            "invalid_fault_request",
+                            "scope='slot' 的故障注入必须指定 slot",
+                            422,
+                        )
+                    s = validate_slot(slot)
+                    n = node or NODE_TARGET
+                    self._store(n).block_slot_write(s)
+                result = "write_blocked"
             else:
                 if scope == "node":
                     n = node or NODE_TARGET
@@ -412,19 +767,31 @@ class Drill:
         for store in (self.node_a, self.node_b):
             if store.node_read_fault:
                 faults.append(
-                    {"scope": "node", "node": store.node_id, "slot": None,
+                    {"scope": "node", "node": store.node_id, "slot": None, "mode": "block_read",
                      "reason": "simulated node read fault"}
+                )
+            if store.node_write_fault:
+                faults.append(
+                    {"scope": "node", "node": store.node_id, "slot": None, "mode": "block_write",
+                     "reason": "simulated node write fault"}
                 )
             for slot in sorted(store.slot_faults):
                 faults.append(
-                    {"scope": "slot", "node": store.node_id, "slot": slot,
+                    {"scope": "slot", "node": store.node_id, "slot": slot, "mode": "block_read",
                      "reason": "simulated per-slot read fault"}
+                )
+            for slot in sorted(store.slot_write_faults):
+                faults.append(
+                    {"scope": "slot", "node": store.node_id, "slot": slot, "mode": "block_write",
+                     "reason": "simulated per-slot write fault"}
                 )
         return faults
 
     # ------------------------------------------------------------------ inventory
     def _tracked_slots_locked(self, snap: PairSnapshot) -> list[int]:
         slots: set[int] = {row["slot"] for row in self.control.all_slots()}
+        slots.update(a["slot"] for a in self.control.list_archives())
+        slots.update(j["slot"] for j in self.control.list_rollback_jobs())
         slots.update(snap.read_slots(NODE_SOURCE))
         slots.update(snap.read_slots(NODE_TARGET))
         return sorted(s for s in slots if 0 <= s < 16384)
@@ -441,6 +808,20 @@ class Drill:
 
     def _build_slot_inventory_locked(self, slot: int, snap: PairSnapshot) -> SlotInventory:
         registry = self.control.get_slot(slot)
+        rollback_job = self.control.get_rollback_job(slot)
+        if rollback_job is not None and rollback_job["state"] == "pending_recovery":
+            # 回档中断待恢复：只显示“待恢复”，不返回可能处于半程的名单
+            return SlotInventory(
+                slot=slot,
+                status="pending_recovery",
+                phase=(registry or {}).get("state") if (registry or {}).get("state") in
+                {"source_owned", "migrating", "target_owned"} else None,
+                reason=(
+                    f"rollback_pending_recovery（回档中断，阶段={rollback_job['phase']}，"
+                    f"该槽写入已暂停；最近错误：{rollback_job.get('last_error') or '无'}）"
+                ),
+                rollback=self._job_view_locked(rollback_job).model_dump(),
+            )
         blocked_reason = self._block_reason(slot)
         if blocked_reason is not None:
             return SlotInventory(
@@ -539,7 +920,29 @@ class Drill:
                 reason = self._block_reason(slot)
                 source_total = self.node_a.count_slot(slot)
                 target_total = self.node_b.count_slot(slot)
-                if reason is not None:
+                job = self.control.get_rollback_job(slot)
+                has_archive = self.control.get_archive(slot) is not None
+                rollback_state = job["state"] if job else None
+                if job is not None and job["state"] == "pending_recovery":
+                    result.append(
+                        SlotSummary(
+                            slot=slot,
+                            status="pending_recovery",
+                            phase="empty",
+                            reason=(
+                                f"rollback_pending_recovery（阶段={job['phase']}，"
+                                f"最近错误：{job.get('last_error') or '无'}）"
+                            ),
+                            source_total=source_total,
+                            target_total=target_total,
+                            registry_state=(registry or {}).get("state"),
+                            migration_started_at=(registry or {}).get("migration_started_at"),
+                            cutover_at=(registry or {}).get("cutover_at"),
+                            has_archive=has_archive,
+                            rollback_state=rollback_state,
+                        )
+                    )
+                elif reason is not None:
                     result.append(
                         SlotSummary(
                             slot=slot,
@@ -551,6 +954,8 @@ class Drill:
                             registry_state=(registry or {}).get("state"),
                             migration_started_at=(registry or {}).get("migration_started_at"),
                             cutover_at=(registry or {}).get("cutover_at"),
+                            has_archive=has_archive,
+                            rollback_state=rollback_state,
                         )
                     )
                 else:
@@ -564,6 +969,8 @@ class Drill:
                             registry_state=(registry or {}).get("state"),
                             migration_started_at=(registry or {}).get("migration_started_at"),
                             cutover_at=(registry or {}).get("cutover_at"),
+                            has_archive=has_archive,
+                            rollback_state=rollback_state,
                         )
                     )
             return result
@@ -597,6 +1004,8 @@ class Drill:
                     slot_count=len(self.node_a.list_slots()),
                     node_read_fault=self.node_a.node_read_fault,
                     blocked_slots=sorted(self.node_a.slot_faults),
+                    node_write_fault=self.node_a.node_write_fault,
+                    write_blocked_slots=sorted(self.node_a.slot_write_faults),
                 ),
                 NODE_TARGET: NodeStatus(
                     node=NODE_TARGET,
@@ -606,9 +1015,13 @@ class Drill:
                     slot_count=len(self.node_b.list_slots()),
                     node_read_fault=self.node_b.node_read_fault,
                     blocked_slots=sorted(self.node_b.slot_faults),
+                    node_write_fault=self.node_b.node_write_fault,
+                    write_blocked_slots=sorted(self.node_b.slot_write_faults),
                 ),
             }
             tracked = {r["slot"] for r in self.control.all_slots()}
+            tracked.update(a["slot"] for a in self.control.list_archives())
+            tracked.update(j["slot"] for j in self.control.list_rollback_jobs())
             tracked.update(self.node_a.list_slots())
             tracked.update(self.node_b.list_slots())
             return Overview(

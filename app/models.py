@@ -5,8 +5,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-SlotStatus = Literal["ok", "pending_check"]
+SlotStatus = Literal["ok", "pending_check", "pending_recovery"]
 SlotPhase = Literal["source_owned", "migrating", "target_owned", "empty"]
+RollbackState = Literal["pending_recovery", "completed"]
 
 
 # ---------------------------------------------------------------- request bodies
@@ -29,10 +30,12 @@ class AddKeyRequest(BaseModel):
 
 class FaultRequest(BaseModel):
     scope: Literal["slot", "node"] = Field(..., description="故障注入范围：单槽或整个节点")
-    mode: Literal["block_read", "clear"] = Field(..., description="block_read=制造无法核实；clear=解除")
+    mode: Literal["block_read", "block_write", "clear"] = Field(
+        ..., description="block_read=无法核实（待查）；block_write=写入报错（用于回档中断演练）；clear=解除"
+    )
     slot: int | None = Field(default=None, ge=0, le=16383, description="scope=slot 时必填")
     node: Literal["node-a", "node-b"] | None = Field(
-        default=None, description="scope=node 时必填；scope=slot 时指定在哪个节点上模拟读故障（默认 node-b）"
+        default=None, description="scope=node 时必填；scope=slot 时指定在哪个节点上模拟故障（默认 node-b）"
     )
     reason: str | None = Field(default=None, max_length=200)
 
@@ -69,11 +72,15 @@ class SlotInventory(BaseModel):
     slot: int = Field(..., description="Redis Cluster 槽号 0..16383")
     status: SlotStatus = Field(
         ...,
-        description="ok=三份名单已在同一时点核实；pending_check=该槽无法核实，名单为 null",
+        description="ok=三份名单已在同一时点核实；pending_check=该槽无法核实，名单为 null；"
+        "pending_recovery=回档中断待恢复，该槽写入已暂停，名单为 null",
     )
     phase: SlotPhase | None = Field(default=None, description="按两边实际存在情况推导的迁槽阶段")
-    reason: str | None = Field(default=None, description="status=pending_check 时的原因")
+    reason: str | None = Field(default=None, description="status=pending_check/pending_recovery 时的原因")
     counts: SlotCounts | None = None
+    rollback: dict[str, Any] | None = Field(
+        default=None, description="待恢复回档作业信息（仅 pending_recovery 时非空）"
+    )
     source_only: list[KeyItem] | None = Field(
         default=None, description="只在源节点 node-a 的键（尚未复制到目标）"
     )
@@ -134,6 +141,8 @@ class NodeStatus(BaseModel):
     slot_count: int
     node_read_fault: bool
     blocked_slots: list[int]
+    node_write_fault: bool = False
+    write_blocked_slots: list[int] = []
 
 
 class Overview(BaseModel):
@@ -157,6 +166,50 @@ class SlotSummary(BaseModel):
     registry_state: str | None = None
     migration_started_at: str | None = None
     cutover_at: str | None = None
+    has_archive: bool = False
+    rollback_state: str | None = None
+
+
+# ---------------------------------------------------------------- rollback
+class ArchiveSummary(BaseModel):
+    slot: int
+    archive_id: str
+    created_at: str
+    cluster_version: int = Field(..., description="存档时点观察到的台账版本")
+    source_node: str
+    target_node: str
+    source_key_count: int
+    target_key_count: int
+
+
+class ArchiveDetail(ArchiveSummary):
+    source_keys: list[KeyItem] = Field(..., description="存档时点源端完整键值（同点读取）")
+    target_keys: list[KeyItem] = Field(..., description="存档时点目标端完整键值（同点读取）")
+    registry: dict[str, Any] | None = Field(..., description="存档时点的槽位台账整行")
+
+
+class RollbackJobView(BaseModel):
+    slot: int
+    state: RollbackState = Field(..., description="pending_recovery=中断待恢复（该槽写入暂停）；completed=已回档")
+    archive_id: str
+    created_at: str
+    updated_at: str
+    finished_at: str | None = None
+    last_error: str | None = None
+    phase: str = Field(..., description="not_started/source_restored/target_restored/completed")
+
+
+class RollbackResult(BaseModel):
+    slot: int
+    state: RollbackState
+    archive_id: str
+    resumed: bool = Field(..., description="true=本次是对待恢复作业的继续执行，false=首次回档")
+    cluster_version: int
+    replaced: dict[str, Any] = Field(
+        ..., description="两端各自删除/写入的行数，例如 {node-a:{deleted,inserted}, ...}"
+    )
+    last_error: str | None = None
+    inventory_url: str
 
 
 class Health(BaseModel):
